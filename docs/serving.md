@@ -87,7 +87,7 @@ streaming), so it never interrupts an answer; retained sessions and the prefix c
 never), the equivalent of llama.cpp's `--sleep-idle-seconds`. An optional body `{"model": ID}` must
 name the served model. `GET /models` reports the state in the llama.cpp router format, so clients
 that manage llama.cpp's router this way work unchanged. Engine counters (`/metrics`, the monitor)
-restart from zero after a reload.
+restart from zero after a reload. Test results and a benchmark: [model-unload-and-kv-host-benchmark.md](model-unload-and-kv-host-benchmark.md).
 
 ### Session persistence
 
