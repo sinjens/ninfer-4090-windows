@@ -108,6 +108,7 @@ int main() {
                       "external context-cost presets are unexpectedly configured by default");
     failures += check(defaults.log_stats_interval_ms == 5000,
                       "periodic throughput interval default mismatch");
+    failures += check(defaults.sleep_idle_seconds == 0, "idle model unload is on by default");
     failures += check(defaults.media_cache_bytes == ninfer::kDefaultMediaCacheBytes &&
                           defaults.media_live_bytes == ninfer::kDefaultMediaLiveBytes &&
                           defaults.media_preprocess_threads == 0,
@@ -280,6 +281,8 @@ int main() {
                                            "8192",
                                            "--log-stats-interval-ms",
                                            "0",
+                                           "--sleep-idle-seconds",
+                                           "900",
                                            "--preserve-thinking",
                                            "--media-cache-mib",
                                            "256",
@@ -307,6 +310,8 @@ int main() {
                       "--pending-timeout-ms did not reach serving options");
     failures += check(configured.log_stats_interval_ms == 0,
                       "--log-stats-interval-ms did not disable periodic reporting");
+    failures += check(configured.sleep_idle_seconds == 900,
+                      "--sleep-idle-seconds did not reach serving options");
     failures += check(configured.media_cache_bytes == (256ULL << 20) &&
                           configured.media_live_bytes == (512ULL << 20) &&
                           configured.media_preprocess_threads == 6,
@@ -427,6 +432,8 @@ int main() {
     failures +=
         check(serve_usage_text("ninfer-serve").find("--log-stats-interval-ms") != std::string::npos,
               "serve help omits --log-stats-interval-ms");
+    failures += check(serve_usage_text("ninfer-serve").find("--sleep-idle-seconds") != std::string::npos,
+                      "serve help omits --sleep-idle-seconds");
     failures += check(serve_usage_text("ninfer-serve").find("--log-level") != std::string::npos,
                       "serve help omits the log-level control");
     failures += check(serve_usage_text("ninfer-serve").find("--media-preprocess-threads") !=

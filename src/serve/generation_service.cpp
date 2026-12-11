@@ -279,12 +279,193 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_options.media_cache_bytes        = options_.media_cache_bytes;
     engine_options.media_live_bytes         = options_.media_live_bytes;
     engine_options.media_preprocess_threads = options_.media_preprocess_threads;
-    engine_options.startup_observer         = std::move(startup_observer);
-    engine_ = std::make_unique<ninfer::Engine>(std::move(engine_options));
+    engine_template_ = std::move(engine_options);
+    {
+        const std::lock_guard load_lock(load_mutex_);
+        build_engine_locked(std::move(startup_observer), false);
+    }
     automatic_private_anchors_ =
-        resolve_automatic_private_anchors(options_, engine_->options().context_cache);
+        resolve_automatic_private_anchors(options_, resolved_options_.context_cache);
     request_capacity_ = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.max_pending_requests);
+    touch();
+    if (options_.sleep_idle_seconds != 0) {
+        idle_thread_ = std::thread([this] { run_idle_watch(); });
+    }
+}
+
+GenerationService::~GenerationService() {
+    {
+        const std::lock_guard lock(idle_mutex_);
+        idle_stopping_ = true;
+    }
+    idle_cv_.notify_all();
+    if (idle_thread_.joinable()) { idle_thread_.join(); }
+}
+
+void GenerationService::touch() const noexcept {
+    last_activity_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                Clock::now().time_since_epoch())
+                                .count());
+}
+
+void GenerationService::build_engine_locked(ninfer::StartupObserver observer, bool warm) const {
+    const auto started             = Clock::now();
+    ninfer::EngineOptions options  = engine_template_;
+    options.startup_observer       = std::move(observer);
+    auto engine                    = std::make_shared<ninfer::Engine>(std::move(options));
+    resolved_options_              = engine->options();
+    resolved_options_.startup_observer = {};
+    sampling_defaults_             = engine->sampling_defaults();
+    load_summary_                  = engine->load_summary();
+    memory_summary_                = engine->memory_summary();
+    {
+        const std::lock_guard lock(engine_mutex_);
+        engine_ = std::move(engine);
+    }
+    engine_epoch_.fetch_add(1);
+    if (warm) {
+        // Same warmup main() runs at startup: the first real request then meets captured graphs.
+        const_cast<GenerationService*>(this)->warmup();
+    }
+    touch();
+    if (logger_ && engine_epoch_.load() > 1) {
+        logger_->info("model loaded | {:.1f}s",
+                      std::chrono::duration<double>(Clock::now() - started).count());
+    }
+}
+
+std::shared_ptr<ninfer::Engine> GenerationService::engine_if_loaded() const {
+    const std::lock_guard lock(engine_mutex_);
+    return engine_;
+}
+
+std::shared_ptr<ninfer::Engine> GenerationService::engine() const {
+    if (auto loaded_engine = engine_if_loaded()) { return loaded_engine; }
+    const std::lock_guard load_lock(load_mutex_);
+    if (auto loaded_engine = engine_if_loaded()) { return loaded_engine; } // another thread loaded it
+    // After a load failed all its attempts, answer at once for a short while instead of letting every
+    // queued request start another full load that would most likely fail the same way.
+    constexpr auto kFailureCooldown = std::chrono::seconds(10);
+    if (last_load_failure_ != Clock::time_point{} &&
+        Clock::now() - last_load_failure_ < kFailureCooldown) {
+        throw ninfer::RequestError(RequestErrorKind::Unavailable,
+                                   "the model could not be loaded: " + last_load_error_);
+    }
+    if (logger_) { logger_->info("{}", "model loading (requested while unloaded)"); }
+    // The device memory a load reserves is what is free right now, so another process briefly holding
+    // a little more (a desktop, a browser) makes one attempt fail; it is usually back seconds later.
+    constexpr int kAttempts = 3;
+    for (int attempt = 1;; ++attempt) {
+        try {
+            build_engine_locked({}, true);
+            last_load_failure_ = {};
+            return engine_if_loaded();
+        } catch (const std::exception& exception) {
+            {
+                const std::lock_guard lock(engine_mutex_);
+                engine_.reset();
+            }
+            if (attempt < kAttempts) {
+                if (logger_) {
+                    logger_->warn("model load failed (attempt {} of {}), retrying in 3s | {}",
+                                  attempt, kAttempts, exception.what());
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(3));
+                continue;
+            }
+            if (logger_) { logger_->error("model load failed | {}", exception.what()); }
+            last_load_failure_ = Clock::now();
+            last_load_error_   = exception.what();
+            throw ninfer::RequestError(RequestErrorKind::Unavailable,
+                                       std::string("the model could not be loaded: ") +
+                                           exception.what());
+        }
+    }
+}
+
+bool GenerationService::loaded() const { return engine_if_loaded() != nullptr; }
+
+void GenerationService::load() { (void)engine(); }
+
+GenerationService::UnloadResult GenerationService::unload(std::string_view reason) {
+    const auto started = Clock::now();
+    // Holding load_mutex_ until the Engine is destroyed: a request arriving meanwhile waits and then
+    // builds a fresh Engine into memory that is already free.
+    const std::lock_guard load_lock(load_mutex_);
+    std::shared_ptr<ninfer::Engine> released;
+    {
+        // Under the capacity lock no request can take a lifetime, so none can reach the Engine
+        // between this check and the release.
+        const std::lock_guard capacity_lock(request_capacity_->mutex);
+        if (request_capacity_->active != 0) { return UnloadResult::Busy; }
+        const std::lock_guard lock(engine_mutex_);
+        if (!engine_) { return UnloadResult::AlreadyUnloaded; }
+        released = std::move(engine_);
+    }
+    // A stats reader, or a request object that has already given back its lifetime, may still hold a
+    // reference for a moment; wait for it so the memory is free when unload returns and a reload
+    // that follows does not find the old Engine's allocations still in place.
+    const long holders      = released.use_count();
+    const auto wait_until   = Clock::now() + std::chrono::seconds(10);
+    while (released.use_count() > 1 && Clock::now() < wait_until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    released.reset();
+    if (logger_) {
+        logger_->info("model unloaded | {} | {:.1f}s{}", reason,
+                      std::chrono::duration<double>(Clock::now() - started).count(),
+                      holders > 1 ? " | released by its last reader" : "");
+    }
+    return UnloadResult::Unloaded;
+}
+
+void GenerationService::run_idle_watch() {
+    const auto idle = std::chrono::milliseconds(
+        static_cast<std::int64_t>(options_.sleep_idle_seconds) * 1000);
+    std::unique_lock lock(idle_mutex_);
+    while (!idle_cv_.wait_for(lock, std::chrono::seconds(1), [this] { return idle_stopping_; })) {
+        if (!loaded() || active_request_count() != 0) { continue; }
+        const std::int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        Clock::now().time_since_epoch())
+                                        .count();
+        if (now_ms - last_activity_ms_.load() < idle.count()) { continue; }
+        lock.unlock();
+        (void)unload("idle " + std::to_string(options_.sleep_idle_seconds) + "s");
+        lock.lock();
+    }
+}
+
+ninfer::LoadSummary GenerationService::load_summary() const { return load_summary_; }
+
+ninfer::MemorySummary GenerationService::memory_summary() const {
+    const auto e = engine_if_loaded();
+    return e ? e->memory_summary() : memory_summary_;
+}
+
+bool GenerationService::healthy() const {
+    const auto e = engine_if_loaded();
+    return e ? e->healthy() : true;
+}
+
+bool GenerationService::is_available() const {
+    const auto e = engine_if_loaded();
+    return e ? e->is_available() : true;
+}
+
+ninfer::RuntimeStats GenerationService::runtime_stats() const {
+    const auto e = engine_if_loaded();
+    return e ? e->runtime_stats() : ninfer::RuntimeStats{};
+}
+
+ninfer::MediaCacheSummary GenerationService::media_cache_summary() const {
+    const auto e = engine_if_loaded();
+    return e ? e->media_cache_summary() : ninfer::MediaCacheSummary{};
+}
+
+std::vector<ninfer::SlotState> GenerationService::slot_states() const {
+    const auto e = engine_if_loaded();
+    return e ? e->slot_states() : std::vector<ninfer::SlotState>{};
 }
 
 std::shared_ptr<RequestLifetime>
@@ -346,7 +527,18 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         const std::invalid_argument error("Vision is disabled for this server");
         throw_invalid_input(error, "vision_disabled");
     }
-    prepared.lifetime = acquire_request_lifetime(deadline_policy);
+    // Load (if unloaded) before taking the lifetime, so the pending deadline doesn't include the
+    // build; then confirm under the lifetime that it is still the loaded Engine (an unload may have
+    // slipped in between, which the lifetime now blocks).
+    for (;;) {
+        try {
+            prepared.engine = engine();
+        } catch (const ninfer::RequestError& exception) { throw_request_error(exception); }
+        prepared.lifetime = acquire_request_lifetime(deadline_policy);
+        if (engine_if_loaded() == prepared.engine) { break; }
+        prepared.lifetime.reset();
+    }
+    touch();
 
     try {
         const auto acquisition_started = Clock::now();
@@ -379,7 +571,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
             .deadline     = prepared.lifetime->deadline,
             .cancellation = CancellationView(is_cancelled),
         };
-        ninfer::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
+        ninfer::PreparedPrompt prompt = prepared.engine->prepare(std::move(input), control);
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
         prepared.enable_thinking = prompt.summary().starts_in_reasoning;
         if (!prepared.enable_thinking) {
@@ -390,7 +582,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         prepared.preparation   = prompt.preparation_stats();
         prepared.prepare_seconds =
             std::chrono::duration<double>(Clock::now() - prepared.lifetime->started).count();
-        prepared.generation = engine_->submit(std::move(prompt), std::move(request_options),
+        prepared.generation = prepared.engine->submit(std::move(prompt), std::move(request_options),
                                               consumer_mode == GenerationConsumerMode::Streaming
                                                   ? ninfer::OutputConsumerMode::Streaming
                                                   : ninfer::OutputConsumerMode::Aggregate,
@@ -427,7 +619,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
             .cancellation = CancellationView(is_cancelled),
         };
         const int prompt_tokens =
-            static_cast<int>(engine_->count_tokens(std::move(input), control));
+            static_cast<int>(engine()->count_tokens(std::move(input), control));
         check_preparation_control(deadline, is_cancelled);
         return prompt_tokens;
     } catch (const ApiException&) { throw; } catch (const ninfer::RequestError& exception) {
@@ -453,7 +645,11 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     ninfer::GenerationResult result;
     try {
         result = prepared.generation.wait(public_sink, cancellation);
-    } catch (const ninfer::RequestError& exception) { throw_request_error(exception); }
+    } catch (const ninfer::RequestError& exception) {
+        touch();
+        throw_request_error(exception);
+    }
+    touch();
     GenerationOutcome outcome;
     outcome.text                = std::move(result.content);
     outcome.reasoning           = std::move(result.reasoning);

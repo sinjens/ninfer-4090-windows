@@ -49,6 +49,10 @@ struct ServeOptions {
     std::optional<std::uint32_t> auto_long_anchors;
     std::filesystem::path context_cost_presets;
     std::uint32_t log_stats_interval_ms    = 5000; // 0 disables periodic Engine throughput logs
+    // --sleep-idle-seconds N: release the Engine (weights, KV, workspaces: all of its device memory) after N
+    // seconds without a request; the next request loads it again. 0 = never (default). POST /models/unload
+    // and /models/load do the same on demand, as llama.cpp's router does.
+    std::uint32_t sleep_idle_seconds       = 0;
     std::size_t max_request_bytes          = kDefaultMaxRequestBytes;
     std::size_t media_cache_bytes          = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes           = kDefaultMediaLiveBytes;

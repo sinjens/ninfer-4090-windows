@@ -76,7 +76,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
            "[--prefill-chunk N] [--decode-rounds-per-prefill N] "
-           "[--turn-checkpoints N (retired)] [--log-stats-interval-ms N] "
+           "[--turn-checkpoints N (retired)] [--log-stats-interval-ms N] [--sleep-idle-seconds N] "
            "[--device N] "
            "[--context-cost-presets FILE] "
            "[--max-request-mib N] [--media-cache-mib N] [--media-live-mib N] "
@@ -127,6 +127,8 @@ std::string serve_usage_text(const char* argv0) {
            "       Responses state is process-local and bounded to 1024 records / 256 MiB by "
            "default\n"
            "       --log-stats-interval-ms defaults to 5000; 0 disables periodic throughput logs\n"
+           "       --sleep-idle-seconds N releases the model's GPU memory after N idle seconds (the next request\n"
+           "       reloads it); POST /models/unload and /models/load do it on demand; default 0 = never\n"
            "       --vision enables media and loads the fixed Vision GPU allocations\n"
            "       --vision-max-tokens sets the per-item Vision scratchpad token capacity (default 8192)\n"
            "       --kv-capacity auto leaves " +
@@ -219,6 +221,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (options.context_cost_presets.empty()) {
                 throw std::invalid_argument("--context-cost-presets must not be empty");
             }
+        } else if (arg == "--sleep-idle-seconds") {
+            options.sleep_idle_seconds = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--sleep-idle-seconds"), "sleep-idle-seconds"));
         } else if (arg == "--log-stats-interval-ms") {
             options.log_stats_interval_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--log-stats-interval-ms"), "log-stats-interval-ms"));
