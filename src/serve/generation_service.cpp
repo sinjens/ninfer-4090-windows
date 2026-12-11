@@ -344,20 +344,44 @@ std::shared_ptr<ninfer::Engine> GenerationService::engine() const {
     if (auto loaded_engine = engine_if_loaded()) { return loaded_engine; }
     const std::lock_guard load_lock(load_mutex_);
     if (auto loaded_engine = engine_if_loaded()) { return loaded_engine; } // another thread loaded it
-    if (logger_) { logger_->info("{}", "model loading (requested while unloaded)"); }
-    try {
-        build_engine_locked({}, true);
-    } catch (const std::exception& exception) {
-        {
-            const std::lock_guard lock(engine_mutex_);
-            engine_.reset();
-        }
-        if (logger_) { logger_->error("model load failed | {}", exception.what()); }
+    // After a load failed all its attempts, answer at once for a short while instead of letting every
+    // queued request start another full load that would most likely fail the same way.
+    constexpr auto kFailureCooldown = std::chrono::seconds(10);
+    if (last_load_failure_ != Clock::time_point{} &&
+        Clock::now() - last_load_failure_ < kFailureCooldown) {
         throw ninfer::RequestError(RequestErrorKind::Unavailable,
-                                   std::string("the model could not be loaded: ") +
-                                       exception.what());
+                                   "the model could not be loaded: " + last_load_error_);
     }
-    return engine_if_loaded();
+    if (logger_) { logger_->info("{}", "model loading (requested while unloaded)"); }
+    // The device memory a load reserves is what is free right now, so another process briefly holding
+    // a little more (a desktop, a browser) makes one attempt fail; it is usually back seconds later.
+    constexpr int kAttempts = 3;
+    for (int attempt = 1;; ++attempt) {
+        try {
+            build_engine_locked({}, true);
+            last_load_failure_ = {};
+            return engine_if_loaded();
+        } catch (const std::exception& exception) {
+            {
+                const std::lock_guard lock(engine_mutex_);
+                engine_.reset();
+            }
+            if (attempt < kAttempts) {
+                if (logger_) {
+                    logger_->warn("model load failed (attempt {} of {}), retrying in 3s | {}",
+                                  attempt, kAttempts, exception.what());
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(3));
+                continue;
+            }
+            if (logger_) { logger_->error("model load failed | {}", exception.what()); }
+            last_load_failure_ = Clock::now();
+            last_load_error_   = exception.what();
+            throw ninfer::RequestError(RequestErrorKind::Unavailable,
+                                       std::string("the model could not be loaded: ") +
+                                           exception.what());
+        }
+    }
 }
 
 bool GenerationService::loaded() const { return engine_if_loaded() != nullptr; }
@@ -379,8 +403,15 @@ GenerationService::UnloadResult GenerationService::unload(std::string_view reaso
         if (!engine_) { return UnloadResult::AlreadyUnloaded; }
         released = std::move(engine_);
     }
-    const long holders = released.use_count();
-    released.reset(); // the last holder frees the device memory (a stats reader may briefly hold one)
+    // A stats reader, or a request object that has already given back its lifetime, may still hold a
+    // reference for a moment; wait for it so the memory is free when unload returns and a reload
+    // that follows does not find the old Engine's allocations still in place.
+    const long holders      = released.use_count();
+    const auto wait_until   = Clock::now() + std::chrono::seconds(10);
+    while (released.use_count() > 1 && Clock::now() < wait_until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    released.reset();
     if (logger_) {
         logger_->info("model unloaded | {} | {:.1f}s{}", reason,
                       std::chrono::duration<double>(Clock::now() - started).count(),

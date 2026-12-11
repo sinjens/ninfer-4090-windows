@@ -240,6 +240,8 @@ private:
     mutable std::mutex engine_mutex_; // guards the engine_ pointer only (held briefly)
     mutable std::shared_ptr<ninfer::Engine> engine_;
     mutable std::atomic<std::uint64_t> engine_epoch_{0};
+    mutable std::chrono::steady_clock::time_point last_load_failure_{}; // guarded by load_mutex_
+    mutable std::string last_load_error_;                              // guarded by load_mutex_
     mutable std::atomic<std::int64_t> last_activity_ms_{0};
     std::mutex idle_mutex_;
     std::condition_variable idle_cv_;

@@ -80,7 +80,7 @@ selected for this process.
 (an image generator, a game) can use the GPU while the server keeps listening. The next generation
 request, or `POST /models/load`, builds the Engine again from the artifact and repeats the startup
 warmup (about 16 s for Qwen4-35B-A3B with `--kv-host` on an RTX 4090), and then runs; the pending
-timeout starts after that load. The CUDA context (about 0.5 GiB) stays with the process. Unload is
+timeout starts after that load. A load reserves the device memory that is free at that moment, so another process briefly holding a little more makes it fail; it is tried three times, 3 s apart, and after a final failure requests are answered 503 at once for 10 s instead of each starting another load. The CUDA context (about 0.5 GiB) stays with the process. Unload is
 refused with HTTP 409 `model_busy` while any request holds a lifetime (running, queued or
 streaming), so it never interrupts an answer; retained sessions and the prefix cache are dropped.
 `--sleep-idle-seconds N` unloads automatically after N seconds without a request (default 0 =
