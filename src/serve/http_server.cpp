@@ -301,6 +301,7 @@ void HttpServer::record_throughput(const ThroughputReport& report) {
 void HttpServer::run_stats_reporter() {
     using Clock                     = std::chrono::steady_clock;
     ninfer::RuntimeStats previous   = service_->runtime_stats();
+    std::uint64_t previous_epoch    = service_->engine_epoch();
     Clock::time_point previous_time = Clock::now();
     const auto interval             = std::chrono::milliseconds(options_.log_stats_interval_ms);
     Clock::time_point next_deadline = previous_time + interval;
@@ -315,6 +316,14 @@ void HttpServer::run_stats_reporter() {
 
         const ninfer::RuntimeStats current = service_->runtime_stats();
         const Clock::time_point now        = Clock::now();
+        if (const std::uint64_t epoch = service_->engine_epoch(); epoch != previous_epoch) {
+            // The model was unloaded or reloaded: its counters restarted, so this interval has no delta.
+            previous_epoch = epoch;
+            previous       = current;
+            previous_time  = now;
+            next_deadline += interval;
+            continue;
+        }
         const ThroughputReport report      = make_throughput_report(
             previous, current, std::chrono::duration<double>(now - previous_time).count());
         if (report_has_activity(report)) { record_throughput(report); }
@@ -469,8 +478,17 @@ void HttpServer::register_routes() {
         }
         std::vector<ninfer::SlotState> slots = service_->slot_states();
         slots.resize(service_->slot_count());
+        ninfer::RuntimeStats baseline;
+        {
+            const std::lock_guard lock(monitor_baseline_mutex_);
+            if (const std::uint64_t epoch = service_->engine_epoch(); epoch != monitor_epoch_) {
+                monitor_epoch_    = epoch; // reloaded: its counters restarted from zero
+                monitor_baseline_ = ninfer::RuntimeStats{};
+            }
+            baseline = monitor_baseline_;
+        }
         res.set_content(metrics_.render_monitor(monitor_context_, service_->runtime_stats(),
-                                                monitor_baseline_, slots,
+                                                baseline, slots,
                                                 service_->active_request_count()),
                         "application/json");
     });
@@ -518,6 +536,25 @@ void HttpServer::register_routes() {
     server_.Get("/v1/models", [this](const httplib::Request& req, httplib::Response& res) {
         handle_models(req, res);
     });
+    // llama.cpp router-shaped model residency: GET /models lists the one model with its status,
+    // POST /models/unload releases its GPU memory (refused with 409 while a request runs), POST
+    // /models/load builds it again (any request also does). Body {"model": id} is optional.
+    server_.Get("/models", [this](const httplib::Request&, httplib::Response& res) {
+        const bool is_loaded = service_ != nullptr && service_->loaded();
+        nlohmann::json model{{"id", public_model_id_},
+                             {"object", "model"},
+                             {"owned_by", "ninfer"},
+                             {"status", {{"value", is_loaded ? "loaded" : "unloaded"}}}};
+        res.set_content(nlohmann::json{{"object", "list"}, {"data", nlohmann::json::array({model})}}
+                            .dump(),
+                        "application/json");
+    });
+    server_.Post("/models/unload", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_model_residency(req, res, false);
+    });
+    server_.Post("/models/load", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_model_residency(req, res, true);
+    });
     server_.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
         handle_model(req, res);
     });
@@ -564,6 +601,50 @@ void HttpServer::register_routes() {
 void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) const {
     res.set_content(make_models_list(public_model_id_, unix_time_now(), options_.max_context,
                                      options_.enable_vision),
+                    "application/json");
+}
+
+void HttpServer::handle_model_residency(const httplib::Request& req, httplib::Response& res,
+                                        bool load) {
+    const auto fail = [&res](int status, std::string code, std::string message) {
+        ApiError error;
+        error.status  = status;
+        error.type    = status >= 500 ? "server_error" : "invalid_request_error";
+        error.code    = std::move(code);
+        error.message = std::move(message);
+        write_openai_error(res, error);
+    };
+    if (!req.body.empty()) {
+        const nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object()) {
+            fail(400, "invalid_json", "the body must be a JSON object");
+            return;
+        }
+        if (body.contains("model") &&
+            (!body["model"].is_string() || body["model"].get<std::string>() != public_model_id_)) {
+            fail(404, "model_not_found", "this server serves only '" + public_model_id_ + "'");
+            return;
+        }
+    }
+    if (load) {
+        try {
+            service_->load();
+        } catch (const std::exception& exception) {
+            fail(503, "model_load_failed", exception.what());
+            return;
+        }
+        res.set_content(nlohmann::json{{"success", true}, {"status", "loaded"}}.dump(),
+                        "application/json");
+        return;
+    }
+    switch (service_->unload("requested")) {
+    case GenerationService::UnloadResult::Busy:
+        fail(409, "model_busy", "the model is answering a request; try again when it is done");
+        return;
+    case GenerationService::UnloadResult::Unloaded:
+    case GenerationService::UnloadResult::AlreadyUnloaded: break;
+    }
+    res.set_content(nlohmann::json{{"success", true}, {"status", "unloaded"}}.dump(),
                     "application/json");
 }
 
@@ -717,6 +798,7 @@ void HttpServer::attach(GenerationService& service) {
                             ? options_.speculative.draft_tokens
                             : 0u};
     monitor_baseline_ = service.runtime_stats();
+    monitor_epoch_    = service.engine_epoch();
     service_                       = &service;
     request_jsonl_.write_server_start(options_, service.engine_options(),
                                       service.sampling_defaults(), public_model_id_, load,

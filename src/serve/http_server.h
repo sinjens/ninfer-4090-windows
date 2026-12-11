@@ -88,6 +88,7 @@ private:
     void handle_response_compact(const httplib::Request& req, httplib::Response& res);
     void handle_models(const httplib::Request& req, httplib::Response& res) const;
     void handle_model(const httplib::Request& req, httplib::Response& res) const;
+    void handle_model_residency(const httplib::Request& req, httplib::Response& res, bool load);
     void handle_slot_action(const httplib::Request& req, httplib::Response& res);
 
     void record_request_start(const RequestLogContext& context);
@@ -104,6 +105,8 @@ private:
     std::string public_model_id_;
     ServeMetrics::MonitorContext monitor_context_; // resolved by attach()
     ninfer::RuntimeStats monitor_baseline_;        // Engine stats at attach, after warmup
+    std::uint64_t monitor_epoch_ = 0;              // engine_epoch() the baseline belongs to
+    std::mutex monitor_baseline_mutex_;
     OpenAIResponsesStore openai_responses_store_;
     ServeMetrics metrics_;
     // Fork-local: the slot routes are ours and have no OperationalLog equivalent, so they

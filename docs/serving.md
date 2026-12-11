@@ -56,6 +56,9 @@ selected for this process.
 |---|---|
 | `GET /health` | Engine readiness |
 | `GET /v1/models` | configured OpenAI model alias and effective `max_model_len` |
+| `GET /models` | llama.cpp router-shaped list of the one model with `status.value` `loaded` or `unloaded` |
+| `POST /models/unload` | release the model's GPU memory (weights, KV, workspaces); 409 `model_busy` while a request runs; see [Model residency](#model-residency) |
+| `POST /models/load` | build the model again (any generation request also does) |
 | `GET /v1/models/{id}` | lookup of the configured alias and effective `max_model_len` |
 | `POST /v1/chat/completions` | OpenAI-style chat generation |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
@@ -70,6 +73,21 @@ selected for this process.
 | `GET /monitor/stats` | the monitor's JSON snapshot: context, KV and scheduler gauges, cumulative totals, slots, last 32 requests |
 | `GET /slots` | per-slot occupancy from the Engine lane table: processing/retained, depths, `session_digest` |
 | `POST /slots/{id}?action=save\|restore\|erase` | session persistence; requires `--slot-save-path` |
+
+### Model residency
+
+`POST /models/unload` destroys the Engine and with it all of its device memory, so another process
+(an image generator, a game) can use the GPU while the server keeps listening. The next generation
+request, or `POST /models/load`, builds the Engine again from the artifact and repeats the startup
+warmup (about 16 s for Qwen4-35B-A3B with `--kv-host` on an RTX 4090), and then runs; the pending
+timeout starts after that load. The CUDA context (about 0.5 GiB) stays with the process. Unload is
+refused with HTTP 409 `model_busy` while any request holds a lifetime (running, queued or
+streaming), so it never interrupts an answer; retained sessions and the prefix cache are dropped.
+`--sleep-idle-seconds N` unloads automatically after N seconds without a request (default 0 =
+never), the equivalent of llama.cpp's `--sleep-idle-seconds`. An optional body `{"model": ID}` must
+name the served model. `GET /models` reports the state in the llama.cpp router format, so clients
+that manage llama.cpp's router this way work unchanged. Engine counters (`/metrics`, the monitor)
+restart from zero after a reload.
 
 ### Session persistence
 
