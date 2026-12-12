@@ -322,8 +322,8 @@ void GenerationService::build_engine_locked(ninfer::StartupObserver observer, bo
     {
         const std::lock_guard lock(engine_mutex_);
         engine_ = std::move(engine);
+        engine_epoch_.fetch_add(1); // with the swap, so stats_snapshot() pairs them consistently
     }
-    engine_epoch_.fetch_add(1);
     if (warm) {
         // Same warmup main() runs at startup: the first real request then meets captured graphs.
         const_cast<GenerationService*>(this)->warmup();
@@ -402,6 +402,7 @@ GenerationService::UnloadResult GenerationService::unload(std::string_view reaso
         const std::lock_guard lock(engine_mutex_);
         if (!engine_) { return UnloadResult::AlreadyUnloaded; }
         released = std::move(engine_);
+        engine_epoch_.fetch_add(1); // the counters now read zero: stats consumers re-baseline
     }
     // A stats reader, or a request object that has already given back its lifetime, may still hold a
     // reference for a moment; wait for it so the memory is free when unload returns and a reload
@@ -451,6 +452,17 @@ bool GenerationService::healthy() const {
 bool GenerationService::is_available() const {
     const auto e = engine_if_loaded();
     return e ? e->is_available() : true;
+}
+
+GenerationService::StatsSnapshot GenerationService::stats_snapshot() const {
+    std::shared_ptr<ninfer::Engine> e;
+    std::uint64_t epoch = 0;
+    {
+        const std::lock_guard lock(engine_mutex_);
+        e     = engine_;
+        epoch = engine_epoch_.load();
+    }
+    return {e ? e->runtime_stats() : ninfer::RuntimeStats{}, epoch};
 }
 
 ninfer::RuntimeStats GenerationService::runtime_stats() const {

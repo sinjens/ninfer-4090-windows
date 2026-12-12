@@ -130,9 +130,15 @@ public:
     UnloadResult unload(std::string_view reason);
     void load();
     [[nodiscard]] bool loaded() const;
-    // Incremented by every Engine build: Engine counters restart from zero after a reload, so
-    // consumers of runtime_stats() deltas re-baseline when it changes.
+    // Incremented by every Engine build and every unload: the counters restart from zero (or read
+    // zero while unloaded), so consumers of runtime_stats() deltas re-baseline when it changes.
     [[nodiscard]] std::uint64_t engine_epoch() const noexcept { return engine_epoch_.load(); }
+    // runtime_stats() and the epoch they belong to, read as one consistent pair.
+    struct StatsSnapshot {
+        ninfer::RuntimeStats stats;
+        std::uint64_t epoch = 0;
+    };
+    [[nodiscard]] StatsSnapshot stats_snapshot() const;
 
     [[nodiscard]] const ServeOptions& options() const noexcept { return options_; }
 

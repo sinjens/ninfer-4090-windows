@@ -300,8 +300,9 @@ void HttpServer::record_throughput(const ThroughputReport& report) {
 
 void HttpServer::run_stats_reporter() {
     using Clock                     = std::chrono::steady_clock;
-    ninfer::RuntimeStats previous   = service_->runtime_stats();
-    std::uint64_t previous_epoch    = service_->engine_epoch();
+    const auto first                = service_->stats_snapshot();
+    ninfer::RuntimeStats previous   = first.stats;
+    std::uint64_t previous_epoch    = first.epoch;
     Clock::time_point previous_time = Clock::now();
     const auto interval             = std::chrono::milliseconds(options_.log_stats_interval_ms);
     Clock::time_point next_deadline = previous_time + interval;
@@ -314,11 +315,12 @@ void HttpServer::run_stats_reporter() {
             }
         }
 
-        const ninfer::RuntimeStats current = service_->runtime_stats();
+        const auto snapshot                = service_->stats_snapshot();
+        const ninfer::RuntimeStats& current = snapshot.stats;
         const Clock::time_point now        = Clock::now();
-        if (const std::uint64_t epoch = service_->engine_epoch(); epoch != previous_epoch) {
+        if (snapshot.epoch != previous_epoch) {
             // The model was unloaded or reloaded: its counters restarted, so this interval has no delta.
-            previous_epoch = epoch;
+            previous_epoch = snapshot.epoch;
             previous       = current;
             previous_time  = now;
             next_deadline += interval;
@@ -334,7 +336,9 @@ void HttpServer::run_stats_reporter() {
         if (next_deadline <= after_write) { next_deadline = after_write + interval; }
     }
 
-    const ninfer::RuntimeStats current = service_->runtime_stats();
+    const auto snapshot                = service_->stats_snapshot();
+    if (snapshot.epoch != previous_epoch) { return; } // counters restarted: no exact tail
+    const ninfer::RuntimeStats& current = snapshot.stats;
     const Clock::time_point now        = Clock::now();
     const ThroughputReport tail        = make_throughput_report(
         previous, current, std::chrono::duration<double>(now - previous_time).count());
@@ -478,16 +482,17 @@ void HttpServer::register_routes() {
         }
         std::vector<ninfer::SlotState> slots = service_->slot_states();
         slots.resize(service_->slot_count());
+        const auto snapshot = service_->stats_snapshot();
         ninfer::RuntimeStats baseline;
         {
             const std::lock_guard lock(monitor_baseline_mutex_);
-            if (const std::uint64_t epoch = service_->engine_epoch(); epoch != monitor_epoch_) {
-                monitor_epoch_    = epoch; // reloaded: its counters restarted from zero
+            if (snapshot.epoch != monitor_epoch_) {
+                monitor_epoch_    = snapshot.epoch; // unloaded or reloaded: counters restarted
                 monitor_baseline_ = ninfer::RuntimeStats{};
             }
             baseline = monitor_baseline_;
         }
-        res.set_content(metrics_.render_monitor(monitor_context_, service_->runtime_stats(),
+        res.set_content(metrics_.render_monitor(monitor_context_, snapshot.stats,
                                                 baseline, slots,
                                                 service_->active_request_count()),
                         "application/json");
